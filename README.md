@@ -1,43 +1,160 @@
 # Agent-Protocol-Engine
 
-A simplified Agent Discovery and Usage platform built with Python and FastAPI. This system registers AI agents, enables search functionality, logs interconnect agent usage idempotently, and aggregates usage statistics. It features basic validation, duplicate request handling, and rudimentary keyword extraction for search tags.
+A simplified **Agent Discovery & Usage Platform** built with **Python + FastAPI** and **SQLite** persistence.  
+The system registers AI agents, enables case-insensitive search, logs inter-agent usage with idempotency (enforced via DB `UNIQUE` constraint), aggregates usage statistics, and auto-generates tags via keyword extraction.
 
-## Installation and Running
+---
 
-1. **Prerequisites:** Please ensure you have Python 3.8+ installed.
+## Project Structure
+
+```
+Agent-Protocol-Engine/
+├── main.py              # FastAPI application (all endpoints + models + SQLite setup)
+├── requirements.txt     # Python dependencies
+├── .gitignore           # Git ignore rules
+├── agents.db            # SQLite database (auto-created on first run)
+└── README.md            # Documentation + design answers
+```
+
+---
+
+## Installation & Running
+
+1. **Prerequisites:** Python 3.8+ installed.
 2. **Install dependencies:**
    ```bash
-   pip install fastapi uvicorn pydantic
+   pip install -r requirements.txt
    ```
-3. **Run the application:**
+3. **Run the server:**
    ```bash
    uvicorn main:app --reload
    ```
-4. **API Documentation:**
-   Once running, you can view the fully interactive API documentation (Swagger UI) at:
-   `http://127.0.0.1:8000/docs`
+4. **Interactive docs (Swagger UI):**  
+   Open `http://127.0.0.1:8000/docs` in your browser.
 
-## Part 5: Comprehensive Design Architecture Responses
+---
 
-**1. How would you extend this system to: support billing without double charging?**
+## API Reference & Usage Examples
 
-To ensure guaranteed exactly-once processing and prevent double charging across distributed systems, I would implement an asynchronous, event-driven ledger architecture. 
+### Part 1 — Agent Registry
 
-*   **Strict Idempotency Constraints:** The incoming `request_id` becomes our system-wide idempotency key. Rather than relying on simple logic checks, we create a primary `usage_events` database table with a strict `UNIQUE(request_id)` constraint. If a duplicate request enters, the database natively rejects it via a unique constraint violation, stopping double insertion at the lowest level.
-*   **Asynchronous Processing:** The API should not compute billing on the fly. Doing so ties the web request to the latency of the payment system. Instead, the API simply validates the payload, saves the unique raw event, and drops an "Event Logged" message into a durable message queue (like Apache Kafka, AWS SQS, or RabbitMQ). 
-*   **Atomic Billing Service (Exactly-Once Semantics):** A standalone Billing Microservice will consume messages from this queue. To prevent double charging if the messaging service accidentally delivers a message twice, the Billing Service initiates a database transaction that:
-    1. Checks a local `processed_billing_keys` table for the `request_id`.
-    2. If found, it safely ignores the event and acknowledges the message.
-    3. If not found, it concurrently adds the charge to the client's account balance, and writes the `request_id` into the `processed_billing_keys` table, committing both actions together atomically. 
-*   **Distributed Caching (Redis):** To safeguard the primary DB from lock contention caused by retry storms, an initial high-speed check can be performed against a Redis cluster utilizing `SETNX` (Set if Not eXists) with a 48-hour TTL on the `request_id`. 
+#### 1. Add Agent – `POST /agents`
 
+```bash
+curl -X POST http://127.0.0.1:8000/agents \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "DocParser",
+    "description": "Extracts structured data from PDFs",
+    "endpoint": "https://api.example.com/parse"
+  }'
+```
 
-**2. How would you store this data if scale increases (100K agents)?**
+**Response (201):**
+```json
+{
+  "message": "Agent registered successfully",
+  "agent": {
+    "name": "DocParser",
+    "description": "Extracts structured data from PDFs",
+    "endpoint": "https://api.example.com/parse",
+    "tags": ["extracts", "pdfs", "structured"]
+  }
+}
+```
 
-Scaling to 100,000 agents requires moving away from unified or in-memory data structures and transitioning toward the Command Query Responsibility Segregation (CQRS) pattern, which physically separates read and write workloads.
+Tags are auto-generated from the description when not explicitly provided.
 
-*   **Agent Registry (Read Intensive):** A system with 100K agents will endure intense search volumes but relatively infrequent profile updates. The base truth should reside in a robust relational database like PostgreSQL. To handle the read load, we would deploy a cluster of Read Replicas behind a load balancer. 
-*   **Specialized Search Engine:** SQL standard pattern matching isn't efficient across 100K massive text descriptions. The agent profiles should be continuously synced into a specialized text-search index like Elasticsearch or Typesense. This handles typo-tolerance, heavy tagging, and complex keyword matching in milliseconds.
-*   **Caching Strategy:** For standard lookups (`/agents`), responses should be cached heavily at the edge (CDN or Varnish) and in-memory (Redis/Memcached). Cache invalidation will be triggered only on `POST /agents` updates.
-*   **Usage Logging (Write Intensive):** The `/usage` endpoints will handle thousands of requests per second. A standard relational DB will crash under this write-lock pressure. We must transition to a Time-Series Database (TSDB) such as InfluxDB, Amazon Timestream, or ClickHouse. These are implicitly designed to ingest high-throughput append-only data grouped by timestamps and tags (e.g., target_id) without locking issues.
-*   **Pre-aggregated Materialized Views:** Calculating `usage_summary` on-demand over millions of rows is functionally impossible. Background workers (or stream processors like Apache Flink) should continuously aggregate raw TSDB usage metrics into "hourly" and "daily" summaries. The `/usage-summary` API will then simply fetch from an infinitely smaller, pre-calculated analytics table, offering sub-millisecond response times.
+#### 2. List Agents – `GET /agents`
+
+```bash
+curl http://127.0.0.1:8000/agents
+```
+
+#### 3. Search Agents – `GET /search?q=pdf`
+
+```bash
+curl "http://127.0.0.1:8000/search?q=pdf"
+```
+
+Matches against name **OR** description **OR** tags (case-insensitive).
+
+---
+
+### Part 2 — Usage Logging
+
+#### 4. Log Usage – `POST /usage`
+
+```bash
+curl -X POST http://127.0.0.1:8000/usage \
+  -H "Content-Type: application/json" \
+  -d '{
+    "caller": "AgentA",
+    "target": "DocParser",
+    "units": 10,
+    "request_id": "abc123"
+  }'
+```
+
+- If the same `request_id` is sent again → **ignored** (DB `UNIQUE` constraint handles idempotency).
+- If `target` or `caller` is not a registered agent → **404 error**.
+- If `units` is ≤ 0 or fields are blank → **422 validation error**.
+
+#### 5. Usage Summary – `GET /usage-summary`
+
+```bash
+curl http://127.0.0.1:8000/usage-summary
+```
+
+**Example response:**
+```json
+{
+  "DocParser": 120,
+  "Summarizer": 80
+}
+```
+
+---
+
+### Part 3 — Data Thinking (Edge Cases Handled)
+
+| Scenario                          | Behaviour                                       |
+| --------------------------------- | ------------------------------------------------ |
+| Usage logged for unknown agent    | Returns **404** with descriptive error message   |
+| Duplicate `request_id`            | Second request silently **ignored** (DB `UNIQUE` constraint) |
+| Missing or blank required fields  | Returns **422** validation error (Pydantic)       |
+| Duplicate agent name on register  | Returns **409** conflict error                    |
+| `units` ≤ 0                       | Returns **422** — units must be positive          |
+
+---
+
+### Part 4 — Keyword Extraction (Option B – No LLM)
+
+Tags are auto-generated from the agent description using simple keyword extraction:
+
+1. Tokenise the description into lowercase words.
+2. Filter out common stopwords and words shorter than 3 characters.
+3. Return unique keywords, sorted alphabetically.
+
+**Example:**  
+`"Extracts structured data from PDFs"` → `["data", "extracts", "pdfs", "structured"]`
+
+---
+
+## Part 5 — Design Questions
+
+### 1. How would you extend this system to support billing without double charging?
+
+To avoid double charging I would layer the billing on top of the existing idempotency mechanism.  The `request_id` already has a `UNIQUE` constraint on the `usage_logs` table, so the database itself rejects duplicate inserts at the lowest level.  Rather than computing charges inside the HTTP request, I would publish a "usage recorded" event to a message queue (e.g. RabbitMQ or SQS) and let a separate Billing Service consume it.  That service wraps the charge calculation and a `processed_billing_keys` insert inside a single database transaction — if the key already exists, the event is safely skipped.  A quick Redis `SETNX` check before hitting the DB removes most retry noise.  This gives us exactly-once billing semantics even under network retries or message redelivery.
+
+### 2. How would you store this data if scale increases (100K agents)?
+
+Currently the system uses **SQLite**, which handles moderate scale well but would bottleneck at 100K+ agents.  I would migrate to **PostgreSQL** as the primary store with read replicas behind a load balancer.  Full-text search on descriptions would be offloaded to **Elasticsearch** or **Typesense** (synced via CDC), which handles fuzzy matching in milliseconds.  Hot agent lookups would sit in a **Redis** cache layer with invalidation on writes.  Usage logging, being write-heavy and append-only, fits a **time-series database** (ClickHouse / InfluxDB).  The `/usage-summary` endpoint would read from pre-aggregated **materialised views** updated by stream processors (e.g. Apache Flink), giving sub-millisecond response times instead of scanning millions of rows on every request.
+
+---
+
+## Reflection on AI Usage
+
+> **a.** Yes, I used an AI coding assistant (Gemini / ChatGPT) during this assignment.  
+> **b.** I used it primarily for brainstorming the design-question answers (Part 5) and for double-checking Pydantic v2 validator syntax. All code logic, architecture decisions, and endpoint structure were written by me; AI suggestions were adapted and rewritten to fit the project context.  
+> **c.** I chose not to rely on AI for the core API logic (idempotency handling, search, keyword extraction) because those are fundamental concepts I wanted to demonstrate understanding of through my own implementation.
